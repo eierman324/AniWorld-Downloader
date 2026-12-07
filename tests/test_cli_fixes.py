@@ -2,6 +2,8 @@
 
 import importlib
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -27,6 +29,109 @@ def test_search_eof_exits_cleanly(monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", eof)
     assert entry.aniworld() == 1
     assert "unexpected error" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", ["--no-menu", "--episode-file"])
+def test_cli_batch_continues_after_url_and_action_failures(
+    monkeypatch, capsys, tmp_path, source
+):
+    urls = [f"https://example.test/episode-{number}" for number in (1, 2, 3)]
+    last_download = Mock()
+    build = Mock(
+        side_effect=[
+            ValueError("unavailable title"),
+            SimpleNamespace(download=Mock(side_effect=RuntimeError("no stream"))),
+            SimpleNamespace(download=last_download),
+        ]
+    )
+    if source == "--episode-file":
+        episode_file = tmp_path / "episodes.txt"
+        episode_file.write_text("\n".join(urls))
+        arguments = [str(episode_file)]
+    else:
+        arguments = urls
+    monkeypatch.setattr(sys, "argv", ["aniworld", source, *arguments])
+    monkeypatch.setattr(entry, "model_for_url", build)
+
+    assert entry.aniworld() == 1
+    assert build.call_args_list == [call(url) for url in urls]
+    last_download.assert_called_once_with()
+    summary = capsys.readouterr().out
+    assert "Downloaded 1 of 3" in summary
+    assert f"{urls[0]}: unavailable title" in summary
+    assert f"{urls[1]}: no stream" in summary
+
+
+@pytest.mark.parametrize("debug", ["--debug", "-d", "env", None])
+def test_startup_environment_requires_debug_and_hides_secrets(
+    monkeypatch, capsys, debug
+):
+    monkeypatch.setattr("logging.Logger.setLevel", lambda *_: None)
+    monkeypatch.setattr(search, "search", lambda: None)
+    monkeypatch.setenv("ANIWORLD_DEBUG_MODE", "1" if debug == "env" else "0")
+    monkeypatch.setenv("ANIWORLD_LANGUAGE", "German Dub")
+    monkeypatch.setenv("ANIWORLD_WEB_BASE_URL", "")
+    monkeypatch.setenv("SSL_CERT_FILE", "/example/ca.pem")
+    monkeypatch.setenv("UNRELATED_SETTING", "unrelated")
+    monkeypatch.setenv("ANIWORLD_NOT_A_SETTING", "unrelated")
+    monkeypatch.delenv("ANIWORLD_USE_STO_SEARCH", raising=False)
+    secret_settings = {
+        "ANIWORLD_ANIWORLD_REMEMBER_TOKEN": "fake-aniworld-cookie",
+        "ANIWORLD_DISCORD_TOKEN": "fake-token",
+        "ANIWORLD_OIDC_CLIENT_SECRET": "",
+        "ANIWORLD_SERIENSTREAM_REMEMBER_TOKEN": "fake-serienstream-cookie",
+        "ANIWORLD_WEB_ADMIN_PASS": "fake-web-password",
+        "ANIWORLD_WEBHOOK_BODY": "fake-body",
+        "ANIWORLD_WEBHOOK_HEADERS": "Authorization: fake-key",
+        "ANIWORLD_WEBHOOK_URL": "https://example.invalid/private",
+    }
+    for key, value in secret_settings.items():
+        monkeypatch.setenv(key, value)
+    argv = [
+        "aniworld",
+        "--language",
+        "English Sub",
+        "--action",
+        "Syncplay",
+        "--syncplay-password",
+        "fake-syncplay-password",
+    ]
+    if debug in ("--debug", "-d"):
+        argv.append(debug)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert entry.aniworld() == 1
+    output = capsys.readouterr().err
+    if debug is None:
+        assert "AniWorld startup environment" not in output
+        return
+
+    assert output.count("AniWorld startup environment") == 1
+    assert "ANIWORLD_DEBUG_MODE='1'" in output
+    assert "ANIWORLD_LANGUAGE='English Sub'" in output
+    assert "ANIWORLD_LANGUAGE='German Dub'" not in output
+    assert "SSL_CERT_FILE='/example/ca.pem'" in output
+    assert "UNRELATED_SETTING" not in output
+    assert "ANIWORLD_NOT_A_SETTING" not in output
+    lines = output.splitlines()
+    assert "ANIWORLD_USE_STO_SEARCH=" in lines
+    assert "ANIWORLD_WEB_BASE_URL=" in lines
+    for key, value in secret_settings.items():
+        expected = "XXXXXXXX" if value else ""
+        assert f"{key}={expected}" in lines
+    assert "ANIWORLD_SYNCPLAY_PASSWORD=XXXXXXXX" in lines
+    assert "fake-" not in output
+    assert "example.invalid/private" not in output
+
+
+def test_web_reloader_does_not_repeat_startup_environment(monkeypatch, capsys):
+    monkeypatch.setenv("ANIWORLD_DEBUG_MODE", "1")
+    monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+    monkeypatch.setattr(sys, "argv", ["aniworld", "--web-ui"])
+
+    entry.parse_args()
+
+    assert "AniWorld startup environment" not in capsys.readouterr().err
 
 
 def test_provider_url_without_provider_is_rejected(monkeypatch):

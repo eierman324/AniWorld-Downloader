@@ -11,7 +11,6 @@ from ...config import (
     INVERSE_LANG_KEY_MAP,
     LANG_KEY_MAP,
     LANG_LABELS,
-    NAMING_TEMPLATE,
     aniworld_page_url,
     build_provider_attempt_order,
     logger,
@@ -27,7 +26,11 @@ from ..common.common import (
 from ..common.common import (
     watch as episode_watch,
 )
-from ..common.extraction import player_buttons, resolve_stream_url
+from ..common.extraction import (
+    player_buttons,
+    require_provider_link,
+    resolve_stream_url,
+)
 from ..common.http import (
     CaptchaRequired,
     PlayerLinkGone,
@@ -35,7 +38,7 @@ from ..common.http import (
     get_saved_login_player,
     raise_for_gone_player_link,
 )
-from ..common.naming import existing_numbered_episode_path
+from ..common.naming import existing_numbered_episode_path, naming_extension
 from ..common.numbering import episode_number_from_title
 from ..common.paths import resolve_download_path
 from .markup import class_content, text
@@ -162,14 +165,7 @@ class AniworldEpisode:
     @property
     def redirect_url(self):
         if self.__redirect_url is None:
-            link = self.provider_link(self.selected_language, self.selected_provider)
-            if link is None:
-                raise ValueError(
-                    f"Language '{self.selected_language}' with provider "
-                    f"'{self.selected_provider}' is not available for "
-                    f"episode: {self.url}"
-                )
-            self.__redirect_url = link
+            self.__redirect_url = require_provider_link(self)
         return self.__redirect_url
 
     def _fetch_player_redirect(self):
@@ -249,13 +245,7 @@ class AniworldEpisode:
     @property
     def _file_extension(self):
         if self.__file_extension is None:
-            naming_template = os.getenv("ANIWORLD_NAMING_TEMPLATE", NAMING_TEMPLATE)
-            file_part = naming_template.split("/")[-1]
-            if "." in file_part:
-                ext = file_part.rsplit(".", 1)[-1]
-                self.__file_extension = ext if ext else "mkv"
-            else:
-                self.__file_extension = "mkv"
+            self.__file_extension = naming_extension()
         return self.__file_extension
 
     @property
@@ -540,14 +530,20 @@ class AniworldEpisode:
                             return get_skip_times(entry.mal_id, absolute)
                 return None
 
-            if len(mal_ids) > getattr(series, "season_count", len(mal_ids)):
-                for part in series._mal_season_parts.get(season_index + 1, []):
-                    if episode_number <= part.episodes:
-                        return get_skip_times(part.mal_id, episode_number)
-                    episode_number -= part.episodes
-                return None
+            mal_id = mal_ids[season_index]
+            if len(mal_ids) <= getattr(series, "season_count", len(mal_ids)):
+                # AniWorld can append a special without adding another TV entry.
+                tv_count = getattr(series, "_mal_tv_counts_before_special", {}).get(
+                    mal_id
+                )
+                if not isinstance(tv_count, int) or not 0 < tv_count < episode_number:
+                    return get_skip_times(mal_id, episode_number)
 
-            return get_skip_times(mal_ids[season_index], episode_number)
+            for part in series._mal_season_parts.get(season_index + 1, ()):
+                if episode_number <= part.episodes:
+                    return get_skip_times(part.mal_id, episode_number)
+                episode_number -= part.episodes
+            return None
         except (CaptchaRequired, RequestException) as exc:
             logger.debug("Could not read AniWorld season data for AniSkip: %s", exc)
             return None

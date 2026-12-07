@@ -5,7 +5,6 @@ from html import unescape
 from urllib.parse import urlsplit
 
 from ...config import (
-    NAMING_TEMPLATE,
     SERIENSTREAM_EPISODE_PATTERN,
     STO_ALL_HOSTS,
     STO_DOMAINS,
@@ -23,13 +22,17 @@ from ..common.common import (
 from ..common.common import (
     watch as episode_watch,
 )
-from ..common.extraction import player_buttons, resolve_stream_url
+from ..common.extraction import (
+    player_buttons,
+    require_provider_link,
+    resolve_stream_url,
+)
 from ..common.http import (
     PLAYER_ACCOUNT_SETTINGS,
     PlayerLinkGone,
     get_saved_login_player,
 )
-from ..common.naming import existing_numbered_episode_path
+from ..common.naming import existing_numbered_episode_path, naming_extension
 from ..common.numbering import episode_number_from_title
 from ..common.paths import resolve_download_path
 from .http import response_text, sto_get, sto_host, sto_rewrite
@@ -291,14 +294,7 @@ class SerienstreamEpisode:
     @property
     def redirect_url(self):
         if self.__redirect_url is None:
-            link = self.provider_link(self.selected_language, self.selected_provider)
-            if link is None:
-                raise ValueError(
-                    f"Language '{self.selected_language}' with provider "
-                    f"'{self.selected_provider}' is not available for "
-                    f"episode: {self.url}"
-                )
-            self.__redirect_url = link
+            self.__redirect_url = require_provider_link(self)
         return self.__redirect_url
 
     def _fetch_player_redirect(self):
@@ -331,29 +327,28 @@ class SerienstreamEpisode:
                 self.__html = self.__provider_data = self.__redirect_url = None
                 resp = self._fetch_player_redirect()
             url = str(resp.url or "")
-            if is_sto_host(url) and is_player_bridge(resp.text):
+            if is_sto_host(url):
                 audio, _ = self._normalize_language(self.selected_language)
-                url = wait_for_player(
-                    sto_rewrite(self.url),
-                    self.selected_provider,
-                    f"{audio.value} Dub",
-                    "1" if audio is Audio.GERMAN else "2",
-                )
-            elif is_sto_host(url):
-                # Still on serienstream.to — modal was shown, need browser
-                _lang_map = {Audio.GERMAN: "Deutsch", Audio.ENGLISH: "Englisch"}
-                lang = self.selected_language
-                audio = lang[0] if isinstance(lang, tuple) else lang
-                language_label = _lang_map.get(audio, "Deutsch")
-
-                result = solve_sto_modal(
-                    self.url,
-                    self.selected_provider,
-                    language_label,
-                    redirect_url=self.redirect_url,
-                )
-                if result:
-                    url = result
+                audio_name = getattr(audio, "value", audio)
+                if is_player_bridge(resp.text):
+                    url = wait_for_player(
+                        sto_rewrite(self.url),
+                        self.selected_provider,
+                        f"{audio_name} Dub",
+                        "1" if audio_name == Audio.GERMAN.value else "2",
+                    )
+                else:
+                    language_label = (
+                        "Englisch" if audio_name == Audio.ENGLISH.value else "Deutsch"
+                    )
+                    result = solve_sto_modal(
+                        self.url,
+                        self.selected_provider,
+                        language_label,
+                        redirect_url=self.redirect_url,
+                    )
+                    if result:
+                        url = result
 
             parsed_provider = urlparse(url.strip())
             if (
@@ -388,13 +383,7 @@ class SerienstreamEpisode:
     @property
     def _file_extension(self):
         if self.__file_extension is None:
-            naming_template = os.getenv("ANIWORLD_NAMING_TEMPLATE", NAMING_TEMPLATE)
-            file_part = naming_template.split("/")[-1]
-            if "." in file_part:
-                ext = file_part.rsplit(".", 1)[-1]
-                self.__file_extension = ext if ext else "mkv"
-            else:
-                self.__file_extension = "mkv"
+            self.__file_extension = naming_extension()
         return self.__file_extension
 
     @property
