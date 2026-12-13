@@ -191,6 +191,7 @@ def series():
                 "description": getattr(found, "description", ""),
                 "genres": getattr(found, "genres", []),
                 "release_year": getattr(found, "release_year", ""),
+                "imdb": getattr(found, "imdb", None) or None,
             }
         )
     except Exception as exc:
@@ -204,6 +205,7 @@ def series():
                     "description": "",
                     "genres": [],
                     "release_year": "",
+                    "imdb": None,
                 }
             )
         logger.exception("Series fetch failed")

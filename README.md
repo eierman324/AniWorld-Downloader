@@ -108,6 +108,7 @@ Sites list the titles; stream hosters provide the video links. The table describ
 | Gupload | Implemented | Not implemented |
 | MoflixClick | Implemented | Not implemented |
 | Vidara | Implemented | Not implemented |
+| Vixeo | Implemented | Not implemented |
 | Vidmoly | Implemented | Implemented |
 | Vidoza | Implemented | Implemented |
 
@@ -127,7 +128,7 @@ To choose a language and provider without opening the menu:
 aniworld --no-menu --language "German Dub" --provider VOE "https://aniworld.to/anime/highschool-dxd/staffel-1/episode-1"
 ```
 
-If the browser opens for AniWorld or SerienStream, select the requested provider and language, complete verification, and continue in the player. In the Web UI, do this through **Solve captcha** in the queue.
+If the browser opens for AniWorld or SerienStream, the downloader tries to select your provider and language and complete verification automatically. If a challenge needs your input, use the browser or **Solve captcha** in the Web UI queue.
 
 For all options, more examples, or your installed version:
 
@@ -216,7 +217,7 @@ Thank you to everyone who reports issues, shares ideas, and contributes code.
 
 ### Credits
 
-AniWorld Downloader uses [mpv](https://github.com/mpv-player/mpv), [IINA](https://github.com/iina/iina), [Syncplay](https://github.com/Syncplay/syncplay), [Anime4K](https://github.com/bloc97/Anime4K), [AniSkip](https://api.aniskip.com/api-docs), [flag-icons](https://github.com/lipis/flag-icons), [new-domain-check](https://github.com/Yezun-hikari/new-domain-check), [fake-useragent](https://github.com/fake-useragent/fake-useragent), [MediathekView](https://github.com/mediathekview/mediathekviewweb), and [TVmaze](https://www.tvmaze.com/) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)).
+AniWorld Downloader uses [mpv](https://github.com/mpv-player/mpv), [IINA](https://github.com/iina/iina), [Syncplay](https://github.com/Syncplay/syncplay), [Anime4K](https://github.com/bloc97/Anime4K), [AniSkip](https://api.aniskip.com/api-docs), [Tenrai API](https://api.tenrai.org/documentation), [flag-icons](https://github.com/lipis/flag-icons), [new-domain-check](https://github.com/Yezun-hikari/new-domain-check), [fake-useragent](https://github.com/fake-useragent/fake-useragent), [MediathekView](https://github.com/mediathekview/mediathekviewweb), and [TVmaze](https://www.tvmaze.com/) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)).
 
 ### Other Cool Projects
 
@@ -229,6 +230,7 @@ AniWorld Downloader uses [mpv](https://github.com/mpv-player/mpv), [IINA](https:
 - [AniBridge](https://github.com/Zzackllack/AniBridge) by Zzackllack — connect supported catalogues to automation tools through FastAPI.
 - [AniLoader](https://github.com/WimWamWom/AniLoader) by WimWamWom — a web-based download manager with automation.
 - [anidl-renamer](https://github.com/eierman324/anidl-renamer) by eierman324 — a Tampermonkey userscript that generates scripts to rename downloaded files using episode titles from the Web UI.
+- [AniWorld-Downloader MediathekView branch](https://github.com/eierman324/AniWorld-Downloader/tree/feature/mediathekview) by eierman324 — download shows and films from German and Swiss public broadcasters through MediathekView.
 
 ## Support and Community
 

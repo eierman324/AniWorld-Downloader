@@ -7,6 +7,7 @@ import pytest
 from patchright.sync_api import Error
 
 from aniworld import autodeps, config
+from aniworld.extractors.common import ProviderUnavailable
 from aniworld.models.common.http import PlayerVerificationTimeout
 from aniworld.playwright import captcha
 
@@ -61,7 +62,11 @@ def player_frame(browser):
         frame.url = navigation.url
         handlers["framenavigated"](frame)
 
-    return SimpleNamespace(request=request, commit=commit)
+    def fail(navigation, reason):
+        navigation.failure = reason
+        handlers["requestfailed"](navigation)
+
+    return SimpleNamespace(request=request, commit=commit, fail=fail)
 
 
 def test_browser_prepares_chromium_and_display_before_launch(browser, monkeypatch):
@@ -122,6 +127,7 @@ def test_player_session_profile_is_opt_in_and_local(
     page.evaluate.return_value = ["voe", "1", link]
 
     def goto(url, **kwargs):
+        page.url = url
         if url == f"{host}/login":
             return SimpleNamespace(
                 ok=True, url=f"{host}/", request=SimpleNamespace(redirected_from=Mock())
@@ -169,6 +175,7 @@ def test_browser_session_opens_login_before_the_episode(
     advance = page.wait_for_timeout.side_effect
 
     def goto(url, **kwargs):
+        page.url = url
         if url == episode_url:
             initial = player_frame.request(link)
             player_frame.commit(player_frame.request(PLAYER, redirected_from=initial))
@@ -261,6 +268,7 @@ def test_manual_player_ignores_other_frames_and_tabs(
         SOURCE, wait_until="domcontentloaded", timeout=30000
     )
     page.mouse.click.assert_not_called()
+    page.locator.assert_not_called()
     handle.close.assert_called_once_with()
 
 
@@ -321,6 +329,411 @@ def test_manual_player_accepts_hoster_navigation_from_the_committed_bridge(
 
     page.goto.side_effect = goto
     assert captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1") == PLAYER
+
+
+@pytest.mark.parametrize("host", ["aniworld.to", "serienstream.to"])
+@pytest.mark.parametrize("manual", [False, True])
+def test_player_bridge_advances_and_solves_late_altcha(
+    browser, player_frame, monkeypatch, host, manual
+):
+    _, page = browser
+    origin = f"https://{host}"
+    source = f"{origin}/episode"
+    link = f"{origin}/r?t=selected"
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "1" if manual else "0")
+    page.evaluate.return_value = ["voe", "1", link]
+    frame = page.query_selector.return_value.content_frame.return_value
+    frame.child_frames = []
+    button = Mock()
+    button.inner_text.return_value = "Weiter"
+    frame.locator.return_value.all.return_value = [button]
+    stage = {"submitted": 0, "verified": False, "verify_calls": 0}
+
+    def evaluate(script, **kwargs):
+        if script == captcha._WIDGETS_JS:
+            if not stage["submitted"]:
+                return []
+            return [{"kind": "altcha", "ready": stage["verified"]}]
+        assert "widget.verify()" in script
+        stage["verify_calls"] += 1
+        stage["verified"] = True
+        return True
+
+    frame.evaluate.side_effect = evaluate
+
+    def submit(script):
+        stage["submitted"] += 1
+        if stage["submitted"] == 2:
+            assert stage["verified"]
+            player_frame.commit(player_frame.request(PLAYER))
+
+    button.evaluate.side_effect = submit
+
+    def goto(url, **kwargs):
+        page.url = url
+        player_frame.commit(player_frame.request(link))
+
+    page.goto.side_effect = goto
+    advance = page.wait_for_timeout.side_effect
+
+    def wait(milliseconds):
+        advance(milliseconds)
+        if manual and stage["submitted"]:
+            stage["verified"] = True
+
+    page.wait_for_timeout.side_effect = wait
+    assert captcha.wait_for_player(source, "VOE", "German Dub", "1") == PLAYER
+    assert stage["submitted"] == 2
+    assert stage["verify_calls"] == (0 if manual else 1)
+
+
+def test_player_challenge_does_not_repeat_continue_while_turnstile_is_pending(
+    browser, monkeypatch
+):
+    _, page = browser
+    frame = Mock(url="https://s.to/r?t=selected", child_frames=[])
+    frame.evaluate.return_value = [
+        {"kind": "turnstile", "ready": False, "modal": True, "pending": True}
+    ]
+    button = Mock()
+    button.inner_text.return_value = "Weiter"
+    frame.locator.return_value.all.return_value = [button]
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "0")
+    challenge = captcha._PlayerChallenge()
+    for _ in range(3):
+        challenge.advance(page, [frame])
+    button.evaluate.assert_called_once()
+    frame.evaluate.return_value = [{"kind": "turnstile", "ready": True, "modal": True}]
+    challenge.advance(page, [frame])
+    challenge.advance(page, [frame])
+    assert button.evaluate.call_count == 2
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_player_solves_the_episode_page_modal(
+    browser, player_frame, monkeypatch, queued
+):
+    from aniworld.models.common import common
+
+    _, page = browser
+    monkeypatch.setattr(captcha._local, "queue_id", 9 if queued else None)
+    monkeypatch.setattr(common, "_force_cancel_requested", lambda: False)
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "0")
+    link = "https://s.to/r?t=selected"
+    page.evaluate.return_value = ["voe", "1", link]
+    bridge = page.query_selector.return_value.content_frame.return_value
+    bridge.child_frames = []
+    bridge.evaluate.return_value = []
+    bridge.locator.return_value.all.return_value = []
+    modal = Mock()
+    modal.count.return_value = 1
+    page.locator.return_value = modal
+    main = page.main_frame
+    main.child_frames = []
+    button = Mock()
+    button.inner_text.return_value = "Weiter"
+    main.locator.return_value.all.return_value = [button]
+    state = {"submissions": 0, "verified": False}
+
+    def evaluate(script, **kwargs):
+        if script == captcha._WIDGETS_JS:
+            if not state["submissions"]:
+                return [
+                    {
+                        "kind": "turnstile",
+                        "ready": False,
+                        "modal": True,
+                        "pending": True,
+                    }
+                ]
+            return [{"kind": "altcha", "ready": state["verified"], "modal": True}]
+        assert "widget.verify()" in script
+        state["verified"] = True
+        return True
+
+    main.evaluate.side_effect = evaluate
+
+    def submit(script):
+        state["submissions"] += 1
+        if state["submissions"] == 2:
+            assert state["verified"]
+            player_frame.commit(player_frame.request(PLAYER))
+
+    button.evaluate.side_effect = submit
+    page.goto.side_effect = lambda *args, **kwargs: player_frame.commit(
+        player_frame.request(link)
+    )
+    assert captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1") == PLAYER
+    assert state == {"submissions": 2, "verified": True}
+    assert all(
+        "#playerPrepareModal" in args.args[0] for args in main.locator.call_args_list
+    )
+    if queued:
+        page.screenshot.assert_called()
+
+
+@pytest.mark.parametrize(
+    "frame_url",
+    ["https://ads.example/r?t=x", "https://s.to/other", "https://voe.sx/e/video"],
+)
+def test_player_bridge_never_interacts_with_unrelated_frames(frame_url):
+    frame = Mock(url=frame_url)
+    assert captcha._player_bridge_frames(frame, captcha.urlparse(SOURCE)) == []
+
+
+def test_player_bridge_does_not_visit_nested_documents():
+    child = Mock(url="https://ads.example/banner", child_frames=[])
+    child.is_detached.return_value = False
+    bridge = Mock(url="https://s.to/r?t=selected", child_frames=[child])
+    assert captcha._player_bridge_frames(bridge, captcha.urlparse(SOURCE)) == [bridge]
+
+
+def test_player_leaves_embedded_checks_to_the_user(browser, monkeypatch):
+    _, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "0")
+    child = Mock(url="https://challenges.cloudflare.com/widget")
+    child.is_detached.return_value = False
+    bridge = Mock(url="https://s.to/r?t=selected", child_frames=[child])
+    bridge.evaluate.return_value = [{"kind": "turnstile", "ready": False}]
+
+    captcha._PlayerChallenge().advance(page, [bridge])
+
+    child.frame_element.return_value.scroll_into_view_if_needed.assert_not_called()
+    page.mouse.click.assert_not_called()
+    bridge.locator.assert_not_called()
+
+
+def test_player_dialog_leaves_unrelated_page_controls_alone(browser, monkeypatch):
+    _, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "0")
+    page.main_frame.child_frames = []
+    page.main_frame.evaluate.return_value = [
+        {"kind": "checkbox", "ready": False, "modal": False}
+    ]
+
+    captcha._PlayerChallenge().advance(page, [page.main_frame], modal=True)
+
+    page.main_frame.get_by_role.assert_not_called()
+    page.main_frame.locator.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [("voe", "2"), ("other", "1")],
+)
+def test_unrequested_player_does_not_interact_with_bridge_or_modal(
+    browser, player_frame, monkeypatch, choice
+):
+    _, page = browser
+    link = "https://s.to/r?t=default"
+    page.evaluate.return_value = [*choice, link]
+    page.goto.side_effect = lambda *a, **k: player_frame.commit(
+        player_frame.request(link)
+    )
+    page.locator.return_value.count.return_value = 1
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_TIMEOUT", "1")
+    advance = Mock()
+    monkeypatch.setattr(captcha._PlayerChallenge, "advance", advance)
+
+    with pytest.raises(PlayerVerificationTimeout):
+        captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1")
+    advance.assert_not_called()
+
+
+@pytest.mark.parametrize("manual", ["0", "1"])
+def test_player_leaves_unrelated_submit_buttons_alone(browser, monkeypatch, manual):
+    _, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", manual)
+    frame = Mock(url="https://s.to/r?t=selected", child_frames=[])
+    frame.evaluate.return_value = []
+    preferences = Mock()
+    preferences.inner_text.return_value = "Save preferences"
+    frame.locator.return_value.all.return_value = [preferences]
+
+    captcha._PlayerChallenge().advance(page, [frame])
+    preferences.evaluate.assert_not_called()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_player_selects_the_requested_track_once_after_a_dialog_closes(
+    browser, player_frame, monkeypatch, queued
+):
+    from aniworld.models.common import common
+
+    _, page = browser
+    monkeypatch.setattr(captcha._local, "queue_id", 9 if queued else None)
+    monkeypatch.setattr(common, "_force_cancel_requested", lambda: False)
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", "0")
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_TIMEOUT", "5")
+    page.evaluate.return_value = ["voe", "1", "https://s.to/r?t=default"]
+    link = "https://s.to/r?t=english"
+    dialog = Mock()
+    dialog.count.side_effect = [1, 0, 0]
+    option = Mock()
+    option.count.return_value = 1
+    option.is_visible.return_value = True
+
+    def locate(selector):
+        if selector.startswith("dialog"):
+            return dialog
+        assert 'data-provider-name="VOE" i' in selector
+        assert 'data-language-id="2"' in selector
+        return option
+
+    page.locator.side_effect = locate
+    advance = page.wait_for_timeout.side_effect
+
+    def navigate(milliseconds):
+        advance(milliseconds)
+        if dialog.count.call_count < 2:
+            option.click.assert_not_called()
+        if page.wait_for_timeout.call_count == 4:
+            page.evaluate.return_value = ["voe", "2", link]
+            start = player_frame.request(link)
+            player_frame.commit(player_frame.request(PLAYER, redirected_from=start))
+
+    page.wait_for_timeout.side_effect = navigate
+    assert captcha.wait_for_player(SOURCE, "VOE", "English Dub", "2") == PLAYER
+    option.click.assert_called_once()
+    if queued:
+        page.screenshot.assert_called()
+
+
+@pytest.mark.parametrize("required_clicks", [1, 2, 3])
+def test_player_retries_a_reset_language_once_before_opening_the_provider_menu(
+    browser, required_clicks
+):
+    _, page = browser
+    dialog, language, menu, option = Mock(), Mock(), Mock(), Mock()
+    dialog.count.return_value = 0
+    option.count.return_value = 1
+    option.get_attribute.return_value = "ja+de"
+    option.is_visible.side_effect = lambda: menu.click.called
+    language.is_visible.side_effect = lambda: (
+        language.click.call_count < required_clicks
+    )
+    dropdown = Mock()
+    dropdown.filter.return_value.locator.return_value = menu
+    menu.is_visible.return_value = True
+
+    def locate(selector):
+        if selector.startswith("dialog"):
+            return dialog
+        if selector == ".dropdown":
+            return dropdown
+        if 'data-track-key="ja+de"' in selector:
+            return language
+        return option
+
+    page.locator.side_effect = locate
+    clicked = []
+    for _ in range(5):
+        captcha._select_player_option(page, "Doodstream", "3", clicked)
+    assert language.click.call_count == min(required_clicks, 2)
+    if required_clicks <= 2:
+        menu.click.assert_called_once()
+        option.click.assert_called_once()
+    else:
+        menu.click.assert_not_called()
+        option.click.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "manual, current_url",
+    [
+        ("1", SOURCE),
+        ("0", "https://other.example/episode"),
+        ("0", SOURCE.replace("episode-1", "episode-2")),
+    ],
+)
+def test_player_leaves_manual_and_unrelated_pages_alone(
+    browser, monkeypatch, manual, current_url
+):
+    _, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_MANUAL", manual)
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_TIMEOUT", "2")
+    page.url = current_url
+    page.evaluate.return_value = ["voe", "1", "https://s.to/r?t=default"]
+    with pytest.raises(PlayerVerificationTimeout):
+        captcha.wait_for_player(SOURCE, "VOE", "English Dub", "2")
+    page.locator.assert_not_called()
+
+
+def test_player_ignores_matching_provider_on_another_episode(
+    browser, player_frame, monkeypatch
+):
+    _, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_TIMEOUT", "3")
+    advance = page.wait_for_timeout.side_effect
+
+    def open_episode(url, track, target):
+        page.url = url
+        link = f"https://s.to/r?t={track}"
+        page.evaluate.return_value = ["voe", "1", link]
+        start = player_frame.request(link)
+        player_frame.commit(player_frame.request(target, redirected_from=start))
+
+    def go_back(milliseconds):
+        advance(milliseconds)
+        open_episode(f"{SOURCE}/?lang=de#player", "original", PLAYER)
+
+    open_other = SOURCE.replace("episode-1", "episode-2")
+    page.goto.side_effect = lambda *a, **k: open_episode(
+        open_other, "other", "https://voe.sx/e/other-episode"
+    )
+    page.wait_for_timeout.side_effect = go_back
+    assert captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1") == PLAYER
+
+
+@pytest.mark.parametrize(
+    "track, failure, unavailable",
+    [
+        ("default", "net::ERR_BLOCKED_BY_RESPONSE", False),
+        ("chosen", "net::ERR_ABORTED", False),
+        ("chosen", "net::ERR_BLOCKED_BY_RESPONSE", True),
+    ],
+)
+def test_only_a_blocked_redirect_for_the_selected_track_marks_the_provider_unavailable(
+    browser, player_frame, track, failure, unavailable
+):
+    _, page = browser
+    selected = "https://s.to/r?t=chosen"
+    page.evaluate.return_value = ["voe", "2", selected]
+
+    def goto(*args, **kwargs):
+        start = player_frame.request(f"https://s.to/r?t={track}")
+        blocked = player_frame.request(PLAYER, redirected_from=start)
+        player_frame.fail(blocked, failure)
+
+    page.goto.side_effect = goto
+    if unavailable:
+        with pytest.raises(ProviderUnavailable, match="VOE"):
+            captcha.wait_for_player(SOURCE, "VOE", "English Dub", "2")
+        page.wait_for_timeout.assert_not_called()
+        return
+
+    def finish(_):
+        start = player_frame.request(selected)
+        player_frame.commit(player_frame.request(PLAYER, redirected_from=start))
+
+    page.wait_for_timeout.side_effect = finish
+    assert captcha.wait_for_player(SOURCE, "VOE", "English Dub", "2") == PLAYER
+
+
+def test_hidden_player_waits_for_the_configured_timeout(browser, monkeypatch):
+    handle, page = browser
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_VISIBLE", "0")
+    monkeypatch.setenv("ANIWORLD_CAPTCHA_TIMEOUT", "3")
+    page.evaluate.return_value = None
+
+    with pytest.raises(
+        PlayerVerificationTimeout, match="ANIWORLD_CAPTCHA_VISIBLE=auto"
+    ) as error:
+        captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1")
+
+    assert "ANIWORLD_SERIENSTREAM_REMEMBER_TOKEN" in str(error.value)
+    assert page.wait_for_timeout.call_count == 6
+    handle.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

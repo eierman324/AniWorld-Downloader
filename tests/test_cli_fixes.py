@@ -2,12 +2,14 @@
 
 import importlib
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
 from aniworld import entry, search
+from aniworld.models.common.http import PlayerVerificationTimeout
 
 # The packages re-export functions that shadow their submodule names.
 a4k = importlib.import_module("aniworld.anime4k.anime4k")
@@ -28,6 +30,20 @@ def test_search_eof_exits_cleanly(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["aniworld"])
     monkeypatch.setattr("builtins.input", eof)
     assert entry.aniworld() == 1
+    assert "unexpected error" not in capsys.readouterr().err
+
+
+def test_player_timeout_exits_without_an_unexpected_error(monkeypatch, capsys):
+    url = "https://serienstream.to/serie/example/staffel-1/episode-1"
+    monkeypatch.setattr(sys, "argv", ["aniworld", url])
+    run = Mock(side_effect=PlayerVerificationTimeout("Verification timed out"))
+    monkeypatch.setattr(entry, "run_action", run)
+    unexpected = Mock()
+    monkeypatch.setattr(entry.logger, "exception", unexpected)
+
+    assert entry.aniworld() == 1
+    run.assert_called_once()
+    unexpected.assert_not_called()
     assert "unexpected error" not in capsys.readouterr().err
 
 
@@ -212,6 +228,45 @@ def test_direct_provider_cli_only_passes_configured_headers(
     [command] = commands
     assert command[command.index("-i") + 1] == url
     assert ("-headers" in command) is expect_headers
+
+
+@pytest.mark.parametrize("suffix", ["js", "ts"])
+def test_direct_vidara_download_handles_disguised_segments(
+    monkeypatch, downloads, suffix
+):
+    import ffmpeg
+
+    from aniworld.extractors import provider_functions
+    from aniworld.models.common import common
+
+    embed = "https://vidaraa.cc/e/example"
+    playlist = "https://cdn.example/master.m3u8?token=test"
+    monkeypatch.setitem(
+        provider_functions, "get_direct_link_from_vidara", lambda url: playlist
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["aniworld", "--provider", "Vidara", "--provider-url", embed]
+    )
+    session = Mock()
+    session.get.side_effect = [
+        Mock(text=f"#EXTM3U\n#EXTINF:8,\npart.{suffix}\n#EXT-X-ENDLIST"),
+        Mock(content=b"segment"),
+    ]
+    monkeypatch.setattr(common.niquests, "Session", lambda: session)
+    inputs = []
+
+    def run(node):
+        args = ffmpeg.get_args(node)
+        source = args[args.index("-i") + 1]
+        inputs.append(source if source == playlist else Path(source).read_bytes())
+        assert Path(args[-1]) == downloads / "input.mkv"
+
+    monkeypatch.setattr(ffmpeg.nodes.OutputStream, "run", run)
+    with pytest.raises(SystemExit) as exc:
+        entry.parse_args()
+    assert exc.value.code == 0
+    assert inputs == [b"segment" if suffix == "js" else playlist]
+    assert not list(downloads.iterdir())
 
 
 def test_legacy_windows_banner_is_printed(monkeypatch, capsys):

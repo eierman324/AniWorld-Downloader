@@ -1,5 +1,6 @@
 """Browser-assisted CAPTCHA solving and provider URL capture."""
 
+import json
 import os
 import queue
 import random
@@ -210,12 +211,20 @@ class _ChallengeSolver:
             for w in widgets
         )
 
-    def ready_to_submit(self, page) -> bool:
+    def ready_to_submit(self, page, frames=None) -> bool:
         manual = os.getenv("ANIWORLD_CAPTCHA_MANUAL", "0").strip() == "1"
         widgets = []
-        for frame in page.frames:
+        self.widgets = None
+        for frame in page.frames if frames is None else frames:
             try:
                 current = _widgets(frame)
+                if (
+                    frames is not None
+                    and frame == page.main_frame
+                    and any(not widget.get("modal") for widget in current)
+                ):
+                    # The episode page can have unrelated controls outside the dialog.
+                    return False
                 widgets.extend(current)
                 for widget in current:
                     if widget.get("pending"):
@@ -265,7 +274,8 @@ class _ChallengeSolver:
                                 ):
                                     checkbox.check(timeout=1000)
                                     clicked = True
-                    else:
+                    elif frames is None:
+                        # A scoped player action must not click into embedded pages.
                         for child in frame.child_frames:
                             if (
                                 child.is_detached()
@@ -303,6 +313,11 @@ class _BrowserHandle:
         self.close = close
 
 
+def _browser_offscreen(default):
+    visible = os.getenv("ANIWORLD_CAPTCHA_VISIBLE", "auto").strip()
+    return visible == "0" if visible in ("0", "1") else default
+
+
 def _launch_browser_context(runtime, offscreen=False, *, profile=None):
     """Use headed Chromium with its native viewport and an optional private profile."""
     from ..autodeps import (
@@ -318,11 +333,8 @@ def _launch_browser_context(runtime, offscreen=False, *, profile=None):
             "Run 'python -m patchright install chromium --no-shell', then try again."
         )
     ensure_chromium_system_dependencies(executable)
-    visible = os.getenv("ANIWORLD_CAPTCHA_VISIBLE", "auto").strip().lower()
-    if visible in ("0", "1"):
-        offscreen = visible == "0"
     args = ["--disable-dev-shm-usage"]
-    if offscreen:
+    if _browser_offscreen(offscreen):
         args.append("--window-position=-32000,-32000")
     if profile is not None:
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -583,13 +595,24 @@ def _provider_result(context, source, submitted, existing_frames):
     return None
 
 
-def _click_submit_button(page):
-    for frame in page.frames:
-        buttons = frame.locator(
-            'button[type="submit"], input[type="submit"], button:has-text("Weiter")'
+def _click_submit_button(page, frames=None, *, modal=False):
+    selector = 'button[type="submit"], input[type="submit"], button:has-text("Weiter")'
+    if frames is not None:
+        # A player document can also contain unrelated forms or external form owners.
+        scope = "#playerPrepareModal " if modal else ""
+        selector = (
+            f'{scope}button:has-text("Weiter"):not([form]):not([formaction])'
+            ":not(form:not(#player-prepare-form) button)"
         )
+    for frame in page.frames if frames is None else frames:
+        buttons = frame.locator(selector)
         for button in buttons.all():
             if button.is_visible() and button.is_enabled():
+                if (
+                    frames is not None
+                    and button.inner_text(timeout=500).strip() != "Weiter"
+                ):
+                    continue
                 # Dispatch the site's click handler without hitting ad overlays.
                 button.evaluate("button => button.click()")
                 return True
@@ -710,6 +733,17 @@ def is_player_bridge(html):
     return bool(re.search(r"""\btype\s*:\s*['"]frameBridge['"]""", html or ""))
 
 
+def _on_episode_page(page, source):
+    """The same provider and language can be selected on a different episode."""
+    current = urlparse(page.url)
+    return (
+        current.scheme == source.scheme
+        and current.netloc.lower().removeprefix("www.")
+        == source.netloc.lower().removeprefix("www.")
+        and current.path.rstrip("/") == source.path.rstrip("/")
+    )
+
+
 def _player_selection(page):
     """Read which host and track the site's player iframe is loading."""
     selection = page.evaluate(
@@ -726,6 +760,41 @@ def _player_selection(page):
     return tuple(selection) if selection else None
 
 
+def _select_player_option(page, provider, language_id, clicked):
+    """Choose one visible player control per poll, letting the site update first."""
+    if page.locator(
+        'dialog[open]:visible, [aria-modal="true"]:visible, .modal.show:visible'
+    ).count():
+        return
+    option = page.locator(
+        f"button[data-play-url][data-provider-name={json.dumps(provider)} i]"
+        f"[data-language-id={json.dumps(language_id)}]:enabled"
+    )
+    if option.count() != 1:
+        return
+
+    # SerienStream shows the buttons directly. AniWorld filters its dropdown by track.
+    step, control = "provider", option
+    if not option.is_visible():
+        track = option.get_attribute("data-track-key", timeout=500)
+        if not track:
+            return
+        language = page.locator(
+            f"button[data-track-key={json.dumps(track)}]:not([data-play-url]):not(.active)"
+        )
+        if language.is_visible():
+            step, control = "language", language
+        else:
+            menu = page.locator(".dropdown").filter(has=option)
+            step, control = "menu", menu.locator('button[data-bs-toggle="dropdown"]')
+    # AniWorld can restore the default language during startup. Retry only that
+    # control once, while the requested language is still inactive.
+    retry_language = step == "language" and clicked == ["language"]
+    if (step not in clicked or retry_language) and control.is_visible():
+        control.click(timeout=500)
+        clicked.append(step)
+
+
 def _track_player_navigation(page, source):
     """Keep the initiating player link attached to each committed frame URL."""
     parsed_source = urlparse(source)
@@ -733,6 +802,7 @@ def _track_player_navigation(page, source):
     request_links = {}
     pending = {}
     committed = {}
+    blocked = {}
 
     def request_started(request):
         if not request.is_navigation_request():
@@ -743,6 +813,7 @@ def _track_player_navigation(page, source):
             return
         if frame.parent_frame != page.main_frame:
             return
+        blocked.pop(frame, None)
         previous = request.redirected_from
         target = urlparse(request.url)
         if previous is not None:
@@ -761,12 +832,72 @@ def _track_player_navigation(page, source):
         request_links[request] = link
         pending[frame, request.url] = link
 
+    def request_failed(request):
+        link = request_links.pop(request, None)
+        if (
+            link
+            and request.redirected_from is not None
+            and request.failure == "net::ERR_BLOCKED_BY_RESPONSE"
+            and _is_provider_url(request.url, source)
+        ):
+            blocked[request.frame] = link
+
     def frame_navigated(frame):
         committed[frame] = pending.pop((frame, frame.url), None)
 
     page.on("request", request_started)
+    page.on("requestfailed", request_failed)
     page.on("framenavigated", frame_navigated)
-    return committed
+    return committed, blocked
+
+
+def _player_bridge_frames(frame, source):
+    """Only interact with the site's selected player, never a hoster or ad."""
+    current = urlparse(frame.url)
+    if (
+        current.scheme != source.scheme
+        or current.netloc.lower().removeprefix("www.")
+        != source.netloc.lower().removeprefix("www.")
+        or current.path.rstrip("/") != "/r"
+    ):
+        return []
+    return [frame]
+
+
+class _PlayerChallenge:
+    """Advance a player bridge while its verification widgets change."""
+
+    def __init__(self):
+        self.solver = _ChallengeSolver(optional=("turnstile",))
+        self.submitted = False
+        self.optional_verified = None
+        self.required = frozenset()
+
+    def advance(self, page, frames, *, modal=False):
+        ready = self.solver.ready_to_submit(page, frames)
+        widgets = self.solver.widgets
+        if widgets is None:
+            return
+        blocked = any(self.solver.blocks(widget) for widget in widgets)
+        verified = self.solver.optional_verified(widgets)
+        required = frozenset(
+            widget["kind"]
+            for widget in widgets
+            if not (widget["kind"] in self.solver.optional and widget.get("modal"))
+        )
+        if blocked:
+            self.submitted = False
+            return
+        retry = self.submitted and (
+            (verified and self.optional_verified is False)
+            or bool(required - self.required)
+        )
+        if (
+            (not self.submitted and (ready or not widgets)) or retry
+        ) and _click_submit_button(page, frames[:1], modal=modal):
+            self.submitted = True
+            self.optional_verified = verified
+            self.required = required
 
 
 def _player_login_hint(url):
@@ -831,56 +962,82 @@ def _wait_for_player_login(context, page, host):
     return False
 
 
-def _player_timeout(url, message):
+def _player_timeout(url, message, hidden_cli):
     from ..models.common.http import PlayerVerificationTimeout
 
+    if hidden_cli:
+        message += " Set ANIWORLD_CAPTCHA_VISIBLE=auto in .env to show the browser."
     message += _player_login_hint(url)
     logger.warning("%s", message)
     return PlayerVerificationTimeout(message)
 
 
 def wait_for_player(url, provider, language, language_id):
-    """Wait for the requested host and track to open in the site's player."""
+    """Select the requested host and track and wait for the site to open them."""
     from ..config import ANIWORLD_CONFIG_DIR
+    from ..extractors.common import ProviderUnavailable
     from ..models.common.common import DownloadCancelled, _force_cancel_requested
     from ..models.common.http import PLAYER_ACCOUNT_SETTINGS
 
     profile = None
     source = urlparse(url)
     host = (source.hostname or "").removeprefix("www.")
+    queued = getattr(_local, "queue_id", None) is not None
+    hidden_cli = not queued and _browser_offscreen(False)
+    viewer = "the queue's CAPTCHA viewer" if queued else "the browser"
     if (
         os.getenv("ANIWORLD_BROWSER_SESSION", "0").strip() == "1"
         and source.scheme == "https"
         and host in PLAYER_ACCOUNT_SETTINGS
-        and getattr(_local, "queue_id", None) is None
+        and not queued
     ):
         profile = ANIWORLD_CONFIG_DIR / f"{host.split('.', 1)[0]}-browser-profile"
         logger.info("Sign in to %s in the browser if needed", host)
     logger.info(
-        "Choose %s (%s) and complete verification in the browser", provider, language
+        "Opening %s (%s). If prompted, complete verification in %s.",
+        provider,
+        language,
+        viewer,
     )
     with (
         _solving(url) as session,
-        _browser(url, offscreen=session is not None, profile=profile) as (
+        _browser(url, offscreen=queued, profile=profile) as (
             context,
             page,
         ),
     ):
         if profile is not None and not _wait_for_player_login(context, page, host):
-            raise _player_timeout(url, f"Browser sign-in timed out for {host}.")
-        player_links = _track_player_navigation(page, url)
+            raise _player_timeout(
+                url, f"Browser sign-in timed out for {host}.", hidden_cli
+            )
+        player_links, blocked = _track_player_navigation(page, url)
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         deadline = time.monotonic() + _captcha_timeout(120)
         expected = (provider.lower(), language_id)
+        auto_select = os.getenv("ANIWORLD_CAPTCHA_MANUAL", "0").strip() != "1"
+        clicked = []
         selected = None
+        last_choice = ()
+        challenge = None
+        challenge_key = None
+        modal_challenge = None
         while time.monotonic() < deadline:
             if session and _force_cancel_requested():
                 raise DownloadCancelled("Download cancelled")
             if session:
                 session.update(page)
+            if not _on_episode_page(page, source):
+                selected = None
+                last_choice = ()
+                clicked.clear()
+                challenge = challenge_key = modal_challenge = None
+                page.wait_for_timeout(500)
+                continue
             result = None
             try:
                 choice = _player_selection(page)
+                stable = choice == last_choice
+                last_choice = choice
                 if choice:
                     selected = choice
                 if selected and selected[:2] == expected:
@@ -888,18 +1045,51 @@ def wait_for_player(url, provider, language, language_id):
                     if element is not None:
                         try:
                             frame = element.content_frame()
+                            if frame is not None and blocked.get(frame) == selected[2]:
+                                raise ProviderUnavailable(
+                                    f"The browser blocked the embedded {provider} player"
+                                )
                             if (
                                 frame is not None
                                 and player_links.get(frame) == selected[2]
                                 and _is_provider_url(frame.url, url)
                             ):
                                 result = frame.url
+                            elif (
+                                choice is not None
+                                and frame is not None
+                                and player_links.get(frame) == selected[2]
+                            ):
+                                frames = _player_bridge_frames(frame, source)
+                                if frames:
+                                    key = (frame, selected[2])
+                                    if key != challenge_key:
+                                        challenge = _PlayerChallenge()
+                                        challenge_key = key
+                                        modal_challenge = None
+                                    challenge.advance(page, frames)
+                                    if (
+                                        page.locator(
+                                            "#playerPrepareModal:visible"
+                                        ).count()
+                                        == 1
+                                    ):
+                                        if modal_challenge is None:
+                                            modal_challenge = _PlayerChallenge()
+                                        modal_challenge.advance(
+                                            page, [page.main_frame], modal=True
+                                        )
+                                    else:
+                                        modal_challenge = None
                         finally:
                             element.dispose()
+                # The site can reset the initial selection while the player loads.
+                elif auto_select and stable and "provider" not in clicked:
+                    _select_player_option(page, provider, language_id, clicked)
             except Error:
                 # The document can change while the player is opening.
                 pass
-            if result:
+            if result and _on_episode_page(page, source):
                 if profile is None:
                     _export_session_cookies(context)
                 if session:
@@ -908,8 +1098,8 @@ def wait_for_player(url, provider, language, language_id):
             page.wait_for_timeout(500)
     raise _player_timeout(
         url,
-        f"Player verification timed out for {url}. "
-        "Retry and complete verification in the browser.",
+        f"Player verification timed out for {url}. Retry and complete verification in {viewer}.",
+        hidden_cli,
     )
 
 
